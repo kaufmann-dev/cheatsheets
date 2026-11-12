@@ -4,6 +4,11 @@
 # Run on the Coolify server as root or with sudo access.
 # Pass --yes to answer every confirmation with yes (cron, scripts, agents).
 # Exit codes: 0 ok, 1 error, 2 diagnose found problems.
+#
+# Automatic cleanup when the Docker disk reaches 90%, checked every 10 minutes,
+# logged to the journal (journalctl -t coolify-recovery):
+#   echo '*/10 * * * * root flock -n /run/coolify-recovery.lock /usr/local/bin/coolify-recovery auto 90 2>&1 | systemd-cat -t coolify-recovery' \
+#     | sudo tee /etc/cron.d/coolify-recovery
 # Requires: docker, bash 4+, GNU coreutils, awk, grep.
 
 set -euo pipefail
@@ -572,6 +577,35 @@ docker_cleanup() {
     "${DOCKER[@]}" builder du 2>/dev/null || warn "Could not read builder cache."
 }
 
+# Unattended cleanup for cron: silent below the threshold, skipped while a
+# Coolify deployment (coolify-helper container) is running. Named volumes are never deleted.
+auto_cleanup() {
+    local threshold="${1:-90}"
+    if [[ ! "$threshold" =~ ^[0-9]+$ ]] || (( threshold < 1 || threshold > 99 )); then
+        bad "Invalid threshold: $threshold (expected 1-99)."
+        return 1
+    fi
+
+    local docker_root pct
+    docker_root=$("${DOCKER[@]}" info --format '{{.DockerRootDir}}' 2>/dev/null || echo '/var/lib/docker')
+    pct=$(path_used_percent "$docker_root")
+    if [[ -z "$pct" ]]; then
+        bad "Could not read disk usage of $docker_root."
+        return 1
+    fi
+
+    (( pct >= threshold )) || return 0
+
+    if "${DOCKER[@]}" ps --format '{{.Image}}' | grep -q 'coolify-helper'; then
+        warn "Docker root at ${pct}% (threshold ${threshold}%), but a Coolify deployment is running. Skipping."
+        return 0
+    fi
+
+    warn "Docker root at ${pct}% (threshold ${threshold}%). Running cleanup."
+    ASSUME_YES=1
+    docker_cleanup
+}
+
 # ---------------------------------------------------------------------------
 # 3. Add swap
 # ---------------------------------------------------------------------------
@@ -720,6 +754,7 @@ Usage:
   coolify-recovery [--yes]                    # interactive menu
   coolify-recovery diagnose                   # exits 2 when problems are found
   coolify-recovery cleanup [--yes] [--volumes]
+  coolify-recovery auto [PERCENT]             # for cron: cleanup --yes once Docker disk >= PERCENT (default 90)
   coolify-recovery swap [auto|2G|4G|8G] [--yes]
   coolify-recovery logs
   coolify-recovery restart [--yes]
@@ -762,6 +797,7 @@ main() {
         case "${args[0]}" in
             diagnose)       diagnose ;;  # set -e turns its return 2 into exit 2
             cleanup)        docker_cleanup ;;
+            auto)           auto_cleanup "${args[1]:-90}" ;;
             swap)           add_swap "${args[1]:-auto}" ;;
             logs)           collect_logs ;;
             restart)        restart_docker ;;
