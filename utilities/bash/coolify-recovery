@@ -1,10 +1,15 @@
 #!/usr/bin/env bash
 # Coolify deployment recovery: diagnose and fix Docker build cache,
-# unused image bloat, and missing swap on small VPSs.
+# unused image and volume bloat, and missing swap on small VPSs.
 # Run on the Coolify server as root or with sudo access.
+# Pass --yes to answer every confirmation with yes (cron, scripts, agents).
+# Exit codes: 0 ok, 1 error, 2 diagnose found problems.
 # Requires: docker, bash 4+, GNU coreutils, awk, grep.
 
 set -euo pipefail
+
+ASSUME_YES=0
+REMOVE_NAMED_VOLUMES=0
 
 # ---------------------------------------------------------------------------
 # Colors and output helpers
@@ -34,9 +39,14 @@ separator() { printf '\n%s\n\n' '───────────────�
 confirm() {
     local prompt="$1"
 
+    if (( ASSUME_YES )); then
+        info "$prompt yes (--yes)"
+        return 0
+    fi
+
     if [[ ! -t 0 ]]; then
-        bad "Confirmation required, but stdin is not interactive."
-        return 1
+        bad "Confirmation required, but stdin is not interactive. Re-run with --yes."
+        exit 1
     fi
 
     printf "%b%s [y/N]%b " "$YEL" "$prompt" "$RST"
@@ -111,6 +121,8 @@ preflight() {
     require_cmd awk
     require_cmd grep
     require_cmd df
+    require_cmd du
+    require_cmd numfmt
     require_cmd free
     require_cmd tail
     require_cmd tr
@@ -189,6 +201,72 @@ parse_image_disk_usage() {
     if [[ -n "$image_line" ]]; then
         read -r _ IMAGE_TOTAL IMAGE_ACTIVE IMAGE_SIZE IMAGE_RECLAIMABLE IMAGE_RECLAIMABLE_PERCENT <<< "$image_line"
     fi
+}
+
+# ---------------------------------------------------------------------------
+# Unattached volume helpers
+# ---------------------------------------------------------------------------
+
+# Volumes no container (running or stopped) references, split into:
+#   DISPOSABLE_VOLUMES: anonymous volumes and BuildKit builder state; safe to remove.
+#   NAMED_VOLUMES:      everything else; may hold data of a stopped or removed app.
+DISPOSABLE_VOLUMES=()
+NAMED_VOLUMES=()
+
+classify_unattached_volumes() {
+    DISPOSABLE_VOLUMES=()
+    NAMED_VOLUMES=()
+
+    local name labels
+    while IFS= read -r name; do
+        [[ -n "$name" ]] || continue
+        labels=$("${DOCKER[@]}" volume inspect -f '{{json .Labels}}' "$name" 2>/dev/null || true)
+
+        if [[ "$labels" == *'"com.docker.volume.anonymous"'* \
+            || "$name" =~ ^[0-9a-f]{64}$ \
+            || "$name" =~ ^buildx_buildkit_.+_state$ ]]; then
+            DISPOSABLE_VOLUMES+=("$name")
+        else
+            NAMED_VOLUMES+=("$name")
+        fi
+    done < <("${DOCKER[@]}" volume ls -q --filter dangling=true)
+}
+
+volume_bytes() {
+    local mountpoint bytes=''
+    mountpoint=$("${DOCKER[@]}" volume inspect -f '{{.Mountpoint}}' "$1" 2>/dev/null || true)
+    if [[ -n "$mountpoint" ]]; then
+        bytes=$("${SUDO[@]}" du -sB1 "$mountpoint" 2>/dev/null | awk '{print $1+0; exit}' || true)
+    fi
+    printf '%s' "${bytes:-0}"
+}
+
+# Prints one line per volume and sets VOLUMES_TOTAL_BYTES.
+VOLUMES_TOTAL_BYTES=0
+
+list_volumes() {
+    VOLUMES_TOTAL_BYTES=0
+
+    local name bytes project
+    for name in "$@"; do
+        bytes=$(volume_bytes "$name")
+        VOLUMES_TOTAL_BYTES=$((VOLUMES_TOTAL_BYTES + bytes))
+        project=$("${DOCKER[@]}" volume inspect -f '{{with .Labels}}{{index . "com.docker.compose.project"}}{{end}}' "$name" 2>/dev/null || true)
+        printf '  %8s  %s%s\n' "$(numfmt --to=iec --suffix=B "$bytes")" "$name" "${project:+  (compose project: $project)}"
+    done
+    printf '  %8s  total\n' "$(numfmt --to=iec --suffix=B "$VOLUMES_TOTAL_BYTES")"
+}
+
+remove_volumes() {
+    local name
+    for name in "$@"; do
+        # docker refuses to remove a volume that a container started using meanwhile.
+        if "${DOCKER[@]}" volume rm "$name" >/dev/null 2>&1; then
+            ok "Removed volume $name"
+        else
+            warn "Kept volume $name (now in use or could not be removed)."
+        fi
+    done
 }
 
 choose_swap_size() {
@@ -344,6 +422,27 @@ diagnose() {
         ok "Images: $IMAGE_TOTAL total, $IMAGE_ACTIVE active, $dangling dangling; $IMAGE_RECLAIMABLE reclaimable of $IMAGE_SIZE $IMAGE_RECLAIMABLE_PERCENT."
     fi
 
+    # --- Unattached volumes ---
+    classify_unattached_volumes
+    if (( ${#DISPOSABLE_VOLUMES[@]} > 0 )); then
+        list_volumes "${DISPOSABLE_VOLUMES[@]}" >/dev/null
+        if (( VOLUMES_TOTAL_BYTES > 2 * 1024 * 1024 * 1024 )); then
+            bad "${#DISPOSABLE_VOLUMES[@]} unattached disposable volume(s) (anonymous or BuildKit state) use $(bytes_to_gib "$VOLUMES_TOTAL_BYTES")."
+            need_cleanup=1
+            ((++problems))
+        else
+            ok "${#DISPOSABLE_VOLUMES[@]} unattached disposable volume(s) use $(bytes_to_gib "$VOLUMES_TOTAL_BYTES")."
+        fi
+    else
+        ok "No unattached disposable volumes."
+    fi
+
+    if (( ${#NAMED_VOLUMES[@]} > 0 )); then
+        warn "${#NAMED_VOLUMES[@]} unattached named volume(s); they may hold data of stopped or removed apps:"
+        list_volumes "${NAMED_VOLUMES[@]}"
+        warn "Review them; to delete them run: coolify-recovery cleanup --volumes"
+    fi
+
     # --- Recent OOM / disk errors in kernel log ---
     if command -v journalctl >/dev/null 2>&1; then
         local oom_hits
@@ -377,6 +476,8 @@ diagnose() {
         if [[ "$need_logs" -eq 1 ]]; then
             warn "After the next failed deployment, run: coolify-recovery logs"
         fi
+
+        return 2
     fi
 }
 
@@ -386,8 +487,14 @@ diagnose() {
 
 docker_cleanup() {
     info "Docker cleanup."
-    warn "This will NOT remove Docker volumes and will NOT stop or remove running containers."
-    warn "It WILL remove stopped containers, BuildKit cache, and all images not referenced by any container."
+    warn "This will NOT stop or remove running containers."
+    warn "It WILL remove stopped containers, BuildKit cache, all images not referenced by any container,"
+    warn "and unattached anonymous and BuildKit state volumes."
+    if (( REMOVE_NAMED_VOLUMES )); then
+        warn "--volumes: it WILL ALSO DELETE unattached named volumes and the data in them."
+    else
+        warn "Unattached named volumes are only listed; pass --volumes to delete them."
+    fi
     warn "Removed images may need to be pulled or rebuilt later."
     separator
 
@@ -412,6 +519,38 @@ docker_cleanup() {
         ok "BuildKit cache pruned."
     else
         warn "BuildKit cache prune skipped."
+    fi
+
+    # Runs after the container prune, so volumes of just-pruned containers are included.
+    separator
+    classify_unattached_volumes
+
+    if (( ${#DISPOSABLE_VOLUMES[@]} > 0 )); then
+        info "Unattached disposable volumes (anonymous or BuildKit builder state):"
+        list_volumes "${DISPOSABLE_VOLUMES[@]}"
+        if confirm "Remove these disposable volumes?"; then
+            remove_volumes "${DISPOSABLE_VOLUMES[@]}"
+        else
+            warn "Disposable volume removal skipped."
+        fi
+    else
+        ok "No unattached disposable volumes."
+    fi
+
+    if (( ${#NAMED_VOLUMES[@]} > 0 )); then
+        info "Unattached named volumes (may hold data of stopped or removed apps):"
+        list_volumes "${NAMED_VOLUMES[@]}"
+        if (( REMOVE_NAMED_VOLUMES )); then
+            if confirm "Permanently delete these named volumes and their data?"; then
+                remove_volumes "${NAMED_VOLUMES[@]}"
+            else
+                warn "Named volume removal skipped."
+            fi
+        else
+            info "Kept. Review them, then run: coolify-recovery cleanup --volumes"
+        fi
+    else
+        ok "No unattached named volumes."
     fi
 
     separator
@@ -567,7 +706,7 @@ menu() {
     echo ''
     info "Coolify Deployment Recovery"
     echo "  1) Diagnose        – inspect server state and recommend recovery actions"
-    echo "  2) Docker cleanup  – prune stopped containers, unused images, BuildKit cache"
+    echo "  2) Docker cleanup  – prune stopped containers, unused images, BuildKit cache, disposable volumes"
     echo "  3) Add swap        – create auto-sized 2G/4G/8G swap file"
     echo "  4) Collect logs    – grab recent Docker and kernel logs"
     echo "  5) Restart Docker  – last resort, interrupts containers"
@@ -578,12 +717,20 @@ menu() {
 usage() {
     cat <<'USAGE'
 Usage:
-  coolify-recovery                 # interactive menu
-  coolify-recovery diagnose
-  coolify-recovery cleanup
-  coolify-recovery swap [auto|2G|4G|8G]
+  coolify-recovery [--yes]                    # interactive menu
+  coolify-recovery diagnose                   # exits 2 when problems are found
+  coolify-recovery cleanup [--yes] [--volumes]
+  coolify-recovery swap [auto|2G|4G|8G] [--yes]
   coolify-recovery logs
-  coolify-recovery restart
+  coolify-recovery restart [--yes]
+
+Options:
+  -y, --yes    Answer every confirmation with yes (for cron, scripts, agents).
+               Without it, a confirmation on a non-interactive stdin exits 1.
+  --volumes    cleanup: also delete unattached named volumes and their data.
+               By default only anonymous and BuildKit state volumes are removed.
+
+Exit codes: 0 ok, 1 error, 2 diagnose found problems.
 USAGE
 }
 
@@ -592,17 +739,33 @@ USAGE
 # ---------------------------------------------------------------------------
 
 main() {
+    local args=()
+    while (( $# > 0 )); do
+        case "$1" in
+            -y|--yes)       ASSUME_YES=1 ;;
+            --volumes)      REMOVE_NAMED_VOLUMES=1 ;;
+            -h|--help|help) usage; exit 0 ;;
+            -*)             bad "Unknown option: $1"; usage; exit 1 ;;
+            *)              args+=("$1") ;;
+        esac
+        shift
+    done
+
+    if (( REMOVE_NAMED_VOLUMES )) && [[ "${args[0]:-}" != "cleanup" ]]; then
+        bad "--volumes only applies to cleanup."
+        exit 1
+    fi
+
     preflight
 
-    if [[ $# -gt 0 ]]; then
-        case "$1" in
-            diagnose)       diagnose ;;
+    if (( ${#args[@]} > 0 )); then
+        case "${args[0]}" in
+            diagnose)       diagnose ;;  # set -e turns its return 2 into exit 2
             cleanup)        docker_cleanup ;;
-            swap)           add_swap "${2:-auto}" ;;
+            swap)           add_swap "${args[1]:-auto}" ;;
             logs)           collect_logs ;;
             restart)        restart_docker ;;
-            -h|--help|help) usage ;;
-            *)              bad "Unknown command: $1"; usage; exit 1 ;;
+            *)              bad "Unknown command: ${args[0]}"; usage; exit 1 ;;
         esac
         exit 0
     fi
@@ -612,7 +775,7 @@ main() {
         printf "%bChoose [1-5/q]:%b " "$CYN" "$RST"
         read -r choice
         case "$choice" in
-            1) diagnose ;;
+            1) diagnose || true ;;
             2) docker_cleanup ;;
             3) add_swap auto ;;
             4) collect_logs ;;

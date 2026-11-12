@@ -57,7 +57,14 @@ docker image prune --all --force
 docker container prune --force
 ```
 
-Do not run `docker volume prune` unless you have confirmed the volumes are unused. Database data often lives in Docker volumes.
+Unattached anonymous volumes (64-hex names) and BuildKit builder state volumes (`buildx_buildkit_*_state`, often several GB) are disposable. List unattached volumes and remove only those:
+
+```bash
+docker volume ls --filter dangling=true
+docker volume rm <anonymous-or-buildx_buildkit_*_state-volume>...
+```
+
+Do not run `docker volume prune --all` unless you have confirmed every unattached named volume is unused. Database data often lives in named volumes, and a stopped app's volume shows as unattached once its container is pruned.
 
 Check the result:
 
