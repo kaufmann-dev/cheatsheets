@@ -1,3 +1,10 @@
+#### Free disk space on a dev machine
+```bash
+dev-cleanup
+dev-cleanup --yes --volumes ~/projects
+```
+*Deletes package manager caches, stopped containers and unused images, and git-ignored build directories (`node_modules`, `.venv`, `target`, ...) under `~/projects`, asking per step. Keeps directories a running process uses; `--volumes` also deletes unused container volumes and their data. Not for the Coolify server, which uses `coolify-recovery`.*
+
 #### Encode MP4 to a maximum size
 ```bash
 video-size input.mp4 4

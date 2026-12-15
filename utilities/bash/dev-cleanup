@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# Developer machine cleanup: free disk space from package manager caches,
+# unused container images and rebuildable project build directories.
+# Runs as the normal user; touches only $HOME and the user's container storage.
+# Each step shows what it would free and asks first; --yes answers every
+# confirmation with yes (cron, scripts, agents).
+# Exit codes: 0 ok, 1 error.
+# Requires: bash 4+, GNU coreutils, findutils. Optional: git, podman or docker,
+# uv, pip, npm, pnpm, go (each step skips tools that are not installed).
+
+set -euo pipefail
+
+ASSUME_YES=0
+REMOVE_VOLUMES=0
+PROJECTS_DIR="$HOME/projects"
+CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+
+if [[ -t 1 ]]; then
+    RED='\033[0;31m'
+    YEL='\033[1;33m'
+    GRN='\033[0;32m'
+    CYN='\033[0;36m'
+    RST='\033[0m'
+else
+    RED=''
+    YEL=''
+    GRN=''
+    CYN=''
+    RST=''
+fi
+
+info() { printf "%b[info]%b  %s\n" "$CYN" "$RST" "$*"; }
+warn() { printf "%b[warn]%b  %s\n" "$YEL" "$RST" "$*"; }
+bad()  { printf "%b[!]%b     %s\n" "$RED" "$RST" "$*"; }
+ok()   { printf "%b[ok]%b    %s\n" "$GRN" "$RST" "$*"; }
+
+separator() { printf '\n%s\n\n' '────────────────────────────────────────────'; }
+
+confirm() {
+    local prompt="$1"
+
+    if (( ASSUME_YES )); then
+        info "$prompt yes (--yes)"
+        return 0
+    fi
+
+    if [[ ! -t 0 ]]; then
+        bad "Confirmation required, but stdin is not interactive. Re-run with --yes."
+        exit 1
+    fi
+
+    printf "%b%s [y/N]%b " "$YEL" "$prompt" "$RST"
+    local ans
+    read -r ans
+    [[ "$ans" =~ ^[Yy]$ ]]
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+
+# Total size of the given paths (missing paths are ignored).
+size_of() {
+    local existing=()
+    local p
+    for p in "$@"; do
+        [[ -e "$p" ]] && existing+=("$p")
+    done
+    if (( ${#existing[@]} == 0 )); then
+        echo 0
+        return
+    fi
+    du -csh "${existing[@]}" 2>/dev/null | tail -1 | cut -f1
+}
+
+disk_status() {
+    df -h "$HOME" | awk 'NR == 2 {print $3 " used, " $4 " free (" $5 ")"}'
+}
+
+# ---------------------------------------------------------------------------
+# Package manager caches: always safe, tools download again on demand
+# ---------------------------------------------------------------------------
+
+clean_caches() {
+    local dirs=(
+        "$CACHE_DIR/uv" "$CACHE_DIR/pip" "$CACHE_DIR/pnpm" "$CACHE_DIR/go-build"
+        "$CACHE_DIR/node-gyp" "$CACHE_DIR/Homebrew" "$HOME/.npm/_cacache"
+    )
+
+    info "Package manager caches (uv, pip, npm, pnpm, go, node-gyp, Homebrew): $(size_of "${dirs[@]}")"
+    confirm "Delete package manager caches?" || return 0
+
+    if have uv; then uv cache clean >/dev/null 2>&1 || warn "uv cache clean failed"; fi
+    if have npm; then npm cache clean --force >/dev/null 2>&1 || warn "npm cache clean failed"; fi
+    if have pnpm; then pnpm store prune >/dev/null 2>&1 || warn "pnpm store prune failed"; fi
+    if have go; then go clean -cache >/dev/null 2>&1 || warn "go clean -cache failed"; fi
+    if have pip; then pip cache purge >/dev/null 2>&1 || true; fi
+    rm -rf "$CACHE_DIR/pip" "$CACHE_DIR/pnpm" "$CACHE_DIR/node-gyp" "$CACHE_DIR/Homebrew" "$CACHE_DIR/go-build"
+    ok "Package manager caches deleted"
+}
+
+# ---------------------------------------------------------------------------
+# Containers: stopped containers and images no container uses
+# ---------------------------------------------------------------------------
+
+clean_containers() {
+    local engine
+    if have podman; then
+        engine=podman
+    elif have docker; then
+        engine=docker
+    else
+        info "No podman or docker found, skipping containers"
+        return 0
+    fi
+
+    "$engine" system df 2>/dev/null || true
+    if (( REMOVE_VOLUMES )); then
+        warn "--volumes: unused volumes are deleted too, including database data of stopped apps"
+    fi
+    confirm "Delete stopped containers and all images no container uses ($engine)?" || return 0
+
+    local args=(system prune --all --force)
+    (( REMOVE_VOLUMES )) && args+=(--volumes)
+    "$engine" "${args[@]}" >/dev/null 2>&1 || warn "$engine system prune reported errors"
+    ok "Container cleanup done"
+}
+
+# ---------------------------------------------------------------------------
+# Build directories: git-ignored output that the next install or build recreates
+# ---------------------------------------------------------------------------
+
+BUILD_NAMES=(node_modules .venv venv target dist build .next .svelte-kit __pycache__)
+
+# A directory is busy when a process has its working directory or an open file in it.
+is_busy() {
+    local dir="$1"
+    local link
+    for link in /proc/[0-9]*/cwd /proc/[0-9]*/fd/*; do
+        case "$(readlink "$link" 2>/dev/null)" in
+            "$dir" | "$dir"/*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Without git only names that are unambiguously generated count.
+is_build_dir() {
+    local dir="$1"
+    local parent name
+    parent=$(dirname "$dir")
+    name=$(basename "$dir")
+
+    if have git && git -C "$parent" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        git -C "$parent" check-ignore -q -- "$name"
+        return
+    fi
+    case "$name" in
+        node_modules | .venv | __pycache__) return 0 ;;
+        target) [[ -f "$parent/Cargo.toml" ]] ;;
+        *) return 1 ;;
+    esac
+}
+
+clean_builds() {
+    if [[ ! -d "$PROJECTS_DIR" ]]; then
+        info "No projects directory at $PROJECTS_DIR, skipping build directories"
+        return 0
+    fi
+
+    local name_args=()
+    local n
+    for n in "${BUILD_NAMES[@]}"; do
+        name_args+=(-name "$n" -o)
+    done
+    unset 'name_args[-1]'
+
+    local candidates=()
+    local busy=()
+    local dir
+    while IFS= read -r -d '' dir; do
+        is_build_dir "$dir" || continue
+        if is_busy "$dir"; then
+            busy+=("$dir")
+        else
+            candidates+=("$dir")
+        fi
+    done < <(find "$PROJECTS_DIR" -mindepth 2 -maxdepth 5 \( -name .git -prune \) -o \
+        -type d \( "${name_args[@]}" \) -prune -print0 2>/dev/null)
+
+    for dir in "${busy[@]}"; do
+        warn "In use, kept: ${dir#"$PROJECTS_DIR"/}"
+    done
+    if (( ${#candidates[@]} == 0 )); then
+        ok "No build directories to delete in $PROJECTS_DIR"
+        return 0
+    fi
+
+    info "${#candidates[@]} build directories in $PROJECTS_DIR: $(size_of "${candidates[@]}")"
+    confirm "Delete them (node_modules, .venv, target, dist, ...)?" || return 0
+    rm -rf -- "${candidates[@]}"
+    ok "Build directories deleted"
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+usage() {
+    cat <<'USAGE'
+Usage:
+  dev-cleanup [--yes] [--volumes] [PROJECTS_DIR]
+
+Steps, each confirmed separately:
+  1. Package manager caches: uv, pip, npm, pnpm, go build, node-gyp, Homebrew.
+  2. Containers (podman, else docker): stopped containers and unused images.
+  3. Build directories under PROJECTS_DIR (default ~/projects): git-ignored
+     node_modules, .venv, venv, target, dist, build, .next, .svelte-kit,
+     __pycache__. Directories a running process uses are kept.
+
+Options:
+  -y, --yes    Answer every confirmation with yes (for cron, scripts, agents).
+               Without it, a confirmation on a non-interactive stdin exits 1.
+  --volumes    Also delete unused container volumes and their data.
+  -h, --help   Show this help.
+
+Exit codes: 0 ok, 1 error.
+USAGE
+}
+
+main() {
+    while (( $# )); do
+        case "$1" in
+            -y | --yes) ASSUME_YES=1 ;;
+            --volumes) REMOVE_VOLUMES=1 ;;
+            -h | --help) usage; exit 0 ;;
+            -*) bad "Unknown option: $1"; usage; exit 1 ;;
+            *) PROJECTS_DIR="${1%/}" ;;
+        esac
+        shift
+    done
+    PROJECTS_DIR=$(realpath -m -- "$PROJECTS_DIR")
+
+    info "Disk before: $(disk_status)"
+    separator
+    clean_caches
+    separator
+    clean_containers
+    separator
+    clean_builds
+    separator
+    info "Disk after: $(disk_status)"
+}
+
+main "$@"

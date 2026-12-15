@@ -27,7 +27,7 @@ python3 utilities/python/cmyk-screen.py --help
 
 | Directory                                        | Scripts                                                                                                                             |
 | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------- |
-| [`utilities/bash/`](utilities/bash/)             | `calculate-races`, `coolify-recovery`, `lockbox`, `video-size`, `webp-resize` (Bash).                                               |
+| [`utilities/bash/`](utilities/bash/)             | `calculate-races`, `coolify-recovery`, `dev-cleanup`, `lockbox`, `video-size`, `webp-resize` (Bash).                                |
 | [`utilities/python/`](utilities/python/)         | `cmyk-screen.py`, `hexagonal-position-calculator.py`, `restrict.py`, `skull-teeth-replace.py` (`uv run --script`), `stl-destep.py`. |
 | [`utilities/javascript/`](utilities/javascript/) | `utils.js` — dependency-free DOM/UI helper functions for browser code.                                                              |
 
